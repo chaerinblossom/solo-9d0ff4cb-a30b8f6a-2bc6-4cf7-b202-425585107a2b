@@ -14,8 +14,12 @@ const STATUS_TEXT = {
   complete: "完整出纸",
   scrapped: "作废",
   in_progress: "出纸中",
+  voided: "装订作废",
+  open: "缺张",
+  filled: "已补齐",
   initial: "初始派单",
   continuation: "换机续单",
+  reprint: "补印单",
 };
 
 function el(tag, props = {}, ...children) {
@@ -241,28 +245,58 @@ function renderPrinters() {
         ));
       }
     } else if (printer.state === "printing" && activeJob) {
-      panel.append(
-        el("div", { class: "body", text: `#${printer.job_id} 《${printer.job_title}》 · 第 ${printer.next_sheet}/${printer.total_sheets} 张` }),
-        attemptLine(printer.attempt),
-        el("div", { class: "actions" },
-          el("button", { class: "small", type: "button", text: "出正面",
-            disabled: !printer.attempt || printer.attempt.front_printed ? "" : null,
-            onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/print`, { side: "front", sheet_no: printer.next_sheet })) }),
-          el("button", { class: "small", type: "button", text: "出背面",
-            disabled: !printer.attempt || !printer.attempt.required_back || !printer.attempt.front_printed || printer.attempt.back_printed ? "" : null,
-            onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/print`, { side: "back", sheet_no: printer.next_sheet })) }),
-          el("button", { class: "warn small", type: "button", text: "报告卡纸",
-            onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/jam`), "已报告卡纸，等待原机停稳") }),
-        ),
-      );
+      if (printer.kind === "reprint") {
+        // 补印机台：按原页码逐面出补印纸，末张背面仍留白。
+        const rid = printer.reprint_id;
+        panel.append(
+          el("div", { class: "body", text: `补印 #${printer.job_id} 《${printer.job_title}》 · 补印第 ${printer.reprint_sheet} 张` }),
+          attemptLine(printer.attempt),
+          el("div", { class: "actions" },
+            el("button", { class: "small", type: "button", text: "补印出正面",
+              disabled: !printer.attempt || printer.attempt.front_printed ? "" : null,
+              onclick: () => act(() => api("POST", `/api/reprints/${rid}/print`, { side: "front", sheet_no: printer.reprint_sheet }), "补印正面已出纸") }),
+            el("button", { class: "small", type: "button", text: "补印出背面",
+              disabled: !printer.attempt || !printer.attempt.required_back || !printer.attempt.front_printed || printer.attempt.back_printed ? "" : null,
+              onclick: () => act(() => api("POST", `/api/reprints/${rid}/print`, { side: "back", sheet_no: printer.reprint_sheet }), "补印背面已出纸") }),
+            el("button", { class: "warn small", type: "button", text: "报告卡纸",
+              onclick: () => act(() => api("POST", `/api/reprints/${rid}/jam`), "补印卡纸，等待机台停稳") }),
+          ),
+        );
+      } else {
+        panel.append(
+          el("div", { class: "body", text: `#${printer.job_id} 《${printer.job_title}》 · 第 ${printer.next_sheet}/${printer.total_sheets} 张` }),
+          attemptLine(printer.attempt),
+          el("div", { class: "actions" },
+            el("button", { class: "small", type: "button", text: "出正面",
+              disabled: !printer.attempt || printer.attempt.front_printed ? "" : null,
+              onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/print`, { side: "front", sheet_no: printer.next_sheet })) }),
+            el("button", { class: "small", type: "button", text: "出背面",
+              disabled: !printer.attempt || !printer.attempt.required_back || !printer.attempt.front_printed || printer.attempt.back_printed ? "" : null,
+              onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/print`, { side: "back", sheet_no: printer.next_sheet })) }),
+            el("button", { class: "warn small", type: "button", text: "报告卡纸",
+              onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/jam`), "已报告卡纸，等待原机停稳") }),
+          ),
+        );
+      }
     } else if (printer.state === "jammed" && activeJob) {
-      panel.append(
-        el("div", { class: "body", text: `#${printer.job_id} 《${printer.job_title}》卡纸，半张已作废。` }),
-        el("div", { class: "actions" },
-          el("button", { class: "danger small", type: "button", text: "确认原机停稳",
-            onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/stop`), "已确认停稳，可换机续印") }),
-        ),
-      );
+      if (printer.kind === "reprint") {
+        const rid = printer.reprint_id;
+        panel.append(
+          el("div", { class: "body", text: `补印 #${printer.job_id} 《${printer.job_title}》第 ${printer.reprint_sheet} 张卡纸，半张已作废。` }),
+          el("div", { class: "actions" },
+            el("button", { class: "danger small", type: "button", text: "确认机台停稳",
+              onclick: () => act(() => api("POST", `/api/reprints/${rid}/stop`), "机台已停稳并释放，缺张可再派") }),
+          ),
+        );
+      } else {
+        panel.append(
+          el("div", { class: "body", text: `#${printer.job_id} 《${printer.job_title}》卡纸，半张已作废。` }),
+          el("div", { class: "actions" },
+            el("button", { class: "danger small", type: "button", text: "确认原机停稳",
+              onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/stop`), "已确认停稳，可换机续印") }),
+          ),
+        );
+      }
     }
     wrap.append(panel);
   }
@@ -270,14 +304,95 @@ function renderPrinters() {
 
 // ---------------------------------------------------------------- 作业
 
+function renderVoidControls(job) {
+  if (job.status !== "completed") return null;
+  const voidSheet = el("select", { class: "small" });
+  // 只允许作废当前完整出纸、且没有未补齐缺张的张号。
+  const openMissing = new Set(job.missing_sheets || []);
+  const available = job.collation
+    .map((c) => c.sheet_no)
+    .filter((no) => !openMissing.has(no))
+    .sort((a, b) => a - b);
+  if (!available.length) {
+    return el("div", { class: "muted", text: "暂无可作废的成品张（缺张补齐后才能再次作废）。" });
+  }
+  for (const no of available) {
+    voidSheet.append(el("option", { value: String(no), text: `第 ${no} 张` }));
+  }
+  return el("div", { class: "actions" },
+    voidSheet,
+    el("button", { class: "danger small", type: "button", text: "作废这张成品",
+      onclick: () => act(async () => {
+        await api("POST", `/api/jobs/${job.id}/voids`, { sheet_no: Number(voidSheet.value), reason: "装订发现破损" });
+      }, "已作废，装订清单标出缺张") }),
+  );
+}
+
+function renderCollation(job) {
+  const openMissing = new Set(job.missing_sheets || []);
+  const filled = new Map((job.voids || []).filter((v) => v.status === "filled").map((v) => [v.sheet_no, v]));
+  const chips = [];
+  for (let no = 1; no <= job.total_sheets; no += 1) {
+    const c = job.collation.find((item) => item.sheet_no === no);
+    if (openMissing.has(no)) {
+      chips.push(el("span", { class: "sheet-chip missing" },
+        el("b", { text: `第${no}张` }), " 缺张待补",
+      ));
+    } else if (c) {
+      const chip = el("span", { class: "sheet-chip" },
+        el("b", { text: `第${c.sheet_no}张` }),
+        ` 正${c.front_page}`,
+        c.back_page === null ? " / 背留白" : ` / 背${c.back_page}`,
+      );
+      if (filled.has(no)) chip.classList.add("refilled");
+      chips.push(chip);
+    }
+  }
+  return el("div", {},
+    el("div", { class: "muted", text: "装订核对（按张号顺序叠放即为原页序；缺张不出现在清单里，补齐后自动填回）：" }),
+    el("div", { class: "collation" }, ...chips),
+  );
+}
+
+function renderReprints(job) {
+  const list = job.reprints || [];
+  if (!list.length) return null;
+  const box = el("div", { class: "reprints" });
+  box.append(el("div", { class: "muted", text: "补印单：" }));
+  for (const rp of list) {
+    const back = rp.required_back ? `背${rp.back_page}` : "背留白";
+    const line = el("div", { class: `reprint ${rp.status}` },
+      el("b", { text: `补印第 ${rp.sheet_no} 张` }),
+      el("span", { class: "mono", text: `正${rp.front_page} / ${back}` }),
+      badge(rp.status),
+      rp.printer_name ? el("span", { class: "muted", text: rp.printer_name }) : null,
+    );
+    const actions = el("div", { class: "actions" });
+    if (rp.status === "queued") {
+      actions.append(el("span", { class: "muted", text: "补印单排队中，等待空闲机台。" }));
+    } else if (rp.status === "stopped") {
+      actions.append(el("button", { class: "small", type: "button", text: "再派补印（换机）",
+        onclick: () => act(() => api("POST", `/api/reprints/${rp.id}/redispatch`, {}), "已重新派出补印") }));
+    } else if (rp.status === "jammed") {
+      actions.append(el("span", { class: "muted", text: "机台停稳前不能再派。" }));
+    } else if (rp.status === "completed") {
+      actions.append(el("span", { class: "muted", text: "补印纸已出齐并填回装订清单。" }));
+    }
+    line.append(actions);
+    box.append(line);
+  }
+  return box;
+}
+
 function renderJobs() {
-  const { jobs } = state.data;
+  const { jobs, printers } = state.data;
   const wrap = document.getElementById("jobs");
   wrap.replaceChildren();
   if (!jobs.length) {
     wrap.append(el("p", { class: "muted", text: "还没有作业。先在左侧录入页面并提交入队。" }));
     return;
   }
+  const freePrinter = printers.find((p) => p.state === "idle");
   for (const job of jobs) {
     const card = el("div", { class: "job" });
     card.append(el("div", { class: "job-head" },
@@ -292,7 +407,7 @@ function renderJobs() {
     for (const seg of job.segments) {
       segments.append(el("div", { class: `segment ${seg.status}` },
         el("div", { class: "seg-line" },
-          el("b", { text: seg.kind === "initial" ? "初始派单" : "换机续单" }),
+          el("b", { text: seg.kind === "initial" ? "初始派单" : (seg.kind === "reprint" ? "补印单" : "换机续单") }),
           el("span", { text: `${seg.printer_name} · 从第 ${seg.start_sheet} 张起` }),
           badge(seg.status),
           seg.note ? el("span", { class: "muted", text: seg.note }) : null,
@@ -300,23 +415,39 @@ function renderJobs() {
       ));
     }
 
+    const missing = (job.missing_sheets || []).length;
     card.append(el("div", { class: "job-body" },
       el("div", { class: "stats" },
-        el("span", {}, "已完整出纸 ", el("b", { text: String(job.printed_sheets) }), " 张"),
-        el("span", {}, "待处理张号 ", el("b", { text: job.current_sheet ? String(job.current_sheet) : "—" })),
+        el("span", {}, "装订清单完整张数 ", el("b", { text: String(job.printed_sheets) }), " 张"),
+        el("span", {}, "缺张 ", el("b", { class: missing ? "warn-text" : "", text: missing ? job.missing_sheets.join("、") : "无" })),
         el("span", {}, "状态 ", el("b", { text: STATUS_TEXT[job.status] || job.status })),
       ),
       segments,
-      job.collation && job.collation.length ? el("div", {},
-        el("div", { class: "muted", text: "装订核对（完整出纸，按张号；按此顺序叠放即为原页序）：" }),
-        el("div", { class: "collation" },
-          ...job.collation.map((c) => el("span", { class: "sheet-chip" },
-            el("b", { text: `第${c.sheet_no}张` }),
-            ` 正${c.front_page}`,
-            c.back_page === null ? " / 背留白" : ` / 背${c.back_page}`,
-          )),
-        ),
+      job.collation.length || (job.voids && job.voids.length) ? renderCollation(job) : null,
+      renderReprints(job),
+      // 缺张补印：每个未补齐缺张一条派单入口，只能选空闲机台。
+      missing ? el("div", { class: "void-actions" },
+        ...job.missing_sheets.map((sheetNo) => {
+          const select = el("select", { class: "small" });
+          let firstIdle = true;
+          for (const p of printers) {
+            const idle = p.state === "idle";
+            select.append(el("option", { value: p.id,
+              text: idle ? `${p.name}（空闲）` : `${p.name}（占用中）`,
+              disabled: idle ? null : "",
+              selected: idle && firstIdle ? "" : null }));
+            if (idle) firstIdle = false;
+          }
+          return el("div", { class: "actions" },
+            el("span", { class: "warn-text", text: `第 ${sheetNo} 张缺张` }),
+            select,
+            el("button", { class: "small", type: "button", text: "在空闲机上补印这张",
+              disabled: freePrinter ? null : "",
+              onclick: () => act(() => api("POST", `/api/jobs/${job.id}/reprints`, { sheet_no: sheetNo, printer_id: select.value }), "补印单已派出") }),
+          );
+        }),
       ) : null,
+      renderVoidControls(job),
       el("div", { class: "actions" },
         job.status === "stopped" ? el("button", { class: "small", type: "button", text: "换机派续单",
           onclick: () => act(() => api("POST", `/api/jobs/${job.id}/switch`, {}), "已派续单") }) : null,
@@ -341,17 +472,18 @@ function renderRecords() {
   for (const rec of records) {
     const frontMark = rec.front_printed ? "✓" : "—";
     const backMark = !rec.required_back ? "留白" : (rec.back_printed ? "✓" : "—");
-    tbody.append(el("tr", { class: rec.status === "scrapped" ? "scrapped" : "" },
+    const note = rec.scrap_reason || (rec.is_reprint ? "补印纸" : "—");
+    tbody.append(el("tr", { class: rec.status === "scrapped" || rec.status === "voided" ? "scrapped" : "" },
       el("td", { class: "mono", text: fmtTime(rec.started_at) }),
       el("td", { text: `#${rec.job_id} ${titles.get(rec.job_id) || ""}` }),
-      el("td", { text: rec.printer_name }),
+      el("td", { text: rec.printer_name + (rec.is_reprint ? "（补印）" : "") }),
       el("td", { class: "mono", text: `第 ${rec.sheet_no} 张` }),
       el("td", { class: "mono", text: String(rec.front_page) }),
       el("td", { class: "mono", text: rec.back_page === null ? "—" : String(rec.back_page) }),
       el("td", { text: frontMark }),
       el("td", { text: backMark }),
       el("td", {}, badge(rec.status, STATUS_TEXT[rec.status] || rec.status)),
-      el("td", { class: "muted", text: rec.scrap_reason || "—" }),
+      el("td", { class: "muted", text: note }),
     ));
   }
 }

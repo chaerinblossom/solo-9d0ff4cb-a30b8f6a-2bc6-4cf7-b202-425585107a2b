@@ -231,6 +231,42 @@ select {
   color: var(--muted);
 }
 .sheet-chip b { color: var(--ink); font-weight: 700; }
+.sheet-chip.missing {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-weight: 700;
+}
+.sheet-chip.refilled {
+  border-color: var(--accent);
+  background: var(--ok-bg);
+}
+
+.void-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px dashed var(--danger);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #fffafa;
+}
+.warn-text { color: var(--danger); font-weight: 700; }
+
+.reprints { display: flex; flex-direction: column; gap: 6px; }
+.reprint {
+  border-left: 3px solid var(--accent);
+  background: #f6fbf8;
+  border-radius: 0 8px 8px 0;
+  padding: 6px 10px;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.reprint.jammed { border-left-color: var(--warn); background: var(--warn-bg); }
+.reprint.stopped { border-left-color: var(--danger); background: var(--danger-bg); }
+.reprint > span, .reprint > b { margin-right: 8px; }
 
 .table-wrap { overflow-x: auto; }table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }

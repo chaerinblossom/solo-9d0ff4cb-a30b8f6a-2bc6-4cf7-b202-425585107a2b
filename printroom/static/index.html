@@ -10,7 +10,7 @@
 <header class="topbar">
   <div>
     <h1>文印室 · 双面打印队列</h1>
-    <p class="sub">按页录入 · 逐面出纸 · 卡纸换机续印 · 按原页序装订</p>
+    <p class="sub">按页录入 · 逐面出纸 · 卡纸换机续印 · 装订作废缺张补印 · 按原页序装订</p>
   </div>
   <div class="topbar-right">
     <span id="server-time" class="muted"></span>
@@ -38,12 +38,14 @@
       <p class="hint">
         每张纸先出正面、再出背面；奇数页文档末张背面留白，直接出纸。
         卡纸时先报告卡纸，等原机<strong>确认停稳</strong>后再换机派续单。
+        装订发现破损时，在作业卡片里作废对应成品张，清单会标出缺张；在空闲机上派补印，
+        补印按原页码逐面出纸、出齐后才填回清单。
       </p>
     </div>
   </section>
 
   <section class="panel">
-    <h2>③ 作业与续单</h2>
+    <h2>③ 作业、续单与缺张补印</h2>
     <div id="jobs" class="jobs"></div>
   </section>
 

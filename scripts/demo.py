@@ -62,10 +62,10 @@ def main() -> int:
         print(f"  作业 #{job['id']} 《{title}》 {pages} 页 / {job['total_sheets']} 张")
         return job["id"]
 
-    def sheet(job_id, no, sides=("front", "back")):
+    def sheet(job_id, no, page_count=None):
         _, job = post(f"/api/jobs/{job_id}/print", {"side": "front", "sheet_no": no})
-        for side in sides[1:]:
-            _, job = post(f"/api/jobs/{job_id}/print", {"side": side, "sheet_no": no})
+        if (page_count if page_count is not None else job["page_count"]) >= no * 2:
+            post(f"/api/jobs/{job_id}/print", {"side": "back", "sheet_no": no})
         return job
 
     try:
@@ -106,6 +106,41 @@ def main() -> int:
         sheet(job2, 4)
         _, job = call(base, "GET", f"/api/jobs/{job2}")
         print(f"  作业状态 {job['status']}，完整出纸 {job['printed_sheets']}/{job['total_sheets']} 张")
+
+        show("试跑三：装订作废 → 缺张补印 → 卡纸停稳再派 → 补齐（5 页 / 3 张，末张背留白）")
+        job3 = make_job("装订补印演示", 5)
+        post(f"/api/jobs/{job3}/start", {"printer_id": "P1"})
+        for no in (1, 2, 3):
+            sheet(job3, no)
+        _, job = call(base, "GET", f"/api/jobs/{job3}")
+        print(f"  原作业完工：{job['status']}，装订清单 {job['printed_sheets']} 张")
+
+        code, job = post(f"/api/jobs/{job3}/voids", {"sheet_no": 2, "reason": "装订发现破损"})
+        print(f"  作废第 2 张 -> 缺张 {job['missing_sheets']}，清单现有张号 "
+              f"{[c['sheet_no'] for c in job['collation']]}，作业状态仍为 {job['status']}")
+        code, body = post(f"/api/jobs/{job3}/reprints", {"sheet_no": 2, "printer_id": "P2"})
+        print(f"  重复派同一缺张的第二份补印 -> ", end="")
+        code2, _ = post(f"/api/jobs/{job3}/reprints", {"sheet_no": 2, "printer_id": "P1"})
+        print(f"{code2}（应被拒绝）")
+        rid = body["id"]
+        print(f"  补印单 #{rid} 派到{body['printer_name']}：正{body['front_page']}/背{body['back_page']}")
+        post(f"/api/reprints/{rid}/print", {"side": "front", "sheet_no": 2})
+        _, job = call(base, "GET", f"/api/jobs/{job3}")
+        print(f"  只出正面时缺张仍为 {job['missing_sheets']}（出齐才填回清单）")
+        post(f"/api/reprints/{rid}/jam")
+        code, _ = post(f"/api/reprints/{rid}/redispatch", {})
+        print(f"  补印卡纸后未停稳就再派 -> {code}（应被拒绝）")
+        post(f"/api/reprints/{rid}/stop")
+        _, state = call(base, "GET", "/api/state")
+        p2 = next(p for p in state["printers"] if p["id"] == "P2")
+        print(f"  确认停稳后 {p2['name']} 状态：{p2['state']}（机台已释放）")
+        code, body = post(f"/api/reprints/{rid}/redispatch", {})
+        print(f"  缺张再派到{body['printer_name']}，状态 {body['status']}，从第 {body['sheet_no']} 张重印两面")
+        post(f"/api/reprints/{rid}/print", {"side": "front", "sheet_no": 2})
+        post(f"/api/reprints/{rid}/print", {"side": "back", "sheet_no": 2})
+        _, job = call(base, "GET", f"/api/jobs/{job3}")
+        print(f"  补印出齐：缺张 {job['missing_sheets']}，清单张号 "
+              f"{[c['sheet_no'] for c in job['collation']]}，作业状态 {job['status']}")
 
         show("出纸记录（网页“出纸记录”表同源）")
         _, state = call(base, "GET", "/api/state")

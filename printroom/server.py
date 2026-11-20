@@ -81,6 +81,10 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 self._json(service.get_job(self.db_path, int(m.group(1))))
                 return
+            m = re.fullmatch(r"/api/reprints/(\d+)", path)
+            if m:
+                self._json(service.get_reprint(self.db_path, int(m.group(1))))
+                return
             m = re.fullmatch(r"/api/documents/(\d+)", path)
             if m:
                 self._json(service.get_document(self.db_path, int(m.group(1))))
@@ -191,6 +195,52 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             printer = str(data.get("printer_id") or "").strip() or None
             self._json(service.switch_job(dbp, int(m.group(1)), printer))
+            return
+
+        # ---- 装订作废与缺张补印 ----
+        m = re.fullmatch(r"/api/jobs/(\d+)/voids", path)
+        if m:
+            sheet_no = int_field("sheet_no")
+            reason = str(data.get("reason") or "")
+            self._json(service.void_sheet(dbp, int(m.group(1)), sheet_no, reason), 201)
+            return
+
+        m = re.fullmatch(r"/api/jobs/(\d+)/reprints", path)
+        if m:
+            sheet_no = int_field("sheet_no")
+            printer = str(data.get("printer_id") or "").strip() or None
+            self._json(
+                service.start_reprint(dbp, int(m.group(1)), sheet_no, printer), 201
+            )
+            return
+
+        m = re.fullmatch(r"/api/reprints/(\d+)/print", path)
+        if m:
+            side = str(data.get("side") or "")
+            expected = data.get("sheet_no")
+            expected_no: Optional[int] = None
+            if expected is not None:
+                try:
+                    expected_no = int(expected)
+                except (TypeError, ValueError):
+                    raise service.ServiceError("sheet_no 必须是整数", 400, "invalid_field")
+            self._json(service.print_reprint_side(dbp, int(m.group(1)), side, expected_no))
+            return
+
+        m = re.fullmatch(r"/api/reprints/(\d+)/jam", path)
+        if m:
+            self._json(service.report_reprint_jam(dbp, int(m.group(1))))
+            return
+
+        m = re.fullmatch(r"/api/reprints/(\d+)/stop", path)
+        if m:
+            self._json(service.confirm_reprint_stopped(dbp, int(m.group(1))))
+            return
+
+        m = re.fullmatch(r"/api/reprints/(\d+)/redispatch", path)
+        if m:
+            printer = str(data.get("printer_id") or "").strip() or None
+            self._json(service.redispatch_reprint(dbp, int(m.group(1)), printer))
             return
 
         self._json({"error": "接口不存在", "code": "not_found"}, 404)

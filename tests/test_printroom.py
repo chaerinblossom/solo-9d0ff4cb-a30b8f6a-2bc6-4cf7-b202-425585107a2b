@@ -93,6 +93,28 @@ class BaseCase(unittest.TestCase):
             self.assertEqual(code, 200, job)
         return job
 
+    def complete_job(self, job_id: int, total_sheets: int) -> dict:
+        job = {}
+        for sheet in range(1, total_sheets + 1):
+            job = self.print_sheet(job_id, sheet)
+        self.assertEqual(job["status"], "completed", job)
+        return job
+
+    def reprint_side(self, reprint_id: int, side: str, sheet_no=None):
+        payload = {"side": side}
+        if sheet_no is not None:
+            payload["sheet_no"] = sheet_no
+        return self.srv.post(f"/api/reprints/{reprint_id}/print", payload)
+
+    def complete_reprint(self, reprint_id: int, sheet_no: int, required_back: bool) -> dict:
+        code, rp = self.reprint_side(reprint_id, "front", sheet_no)
+        self.assertEqual(code, 200, rp)
+        if required_back:
+            code, rp = self.reprint_side(reprint_id, "back", sheet_no)
+            self.assertEqual(code, 200, rp)
+        self.assertEqual(rp["status"], "completed", rp)
+        return rp
+
     def state(self) -> dict:
         code, data = self.srv.get("/api/state")
         self.assertEqual(code, 200, data)
@@ -377,6 +399,265 @@ class JamTests(BaseCase):
         code, body = self.srv.post(f"/api/jobs/{job1}/switch", {"printer_id": "P2"})
         self.assertEqual(code, 409, body)
         self.assertEqual(body["code"], "printer_busy")
+
+
+class ReprintTests(BaseCase):
+    def _completed_job(self, title: str = "补印作业", pages: int = 6, printer: str = "P1") -> tuple[int, int]:
+        job_id = self.finalize(self.make_doc(title, pages))["id"]
+        self.start(job_id, printer)
+        total = (pages + 1) // 2
+        self.complete_job(job_id, total)
+        return job_id, total
+
+    def test_void_marks_missing_and_keeps_history(self):
+        job_id, total = self._completed_job(pages=6)
+        code, body = self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 2, "reason": "破损"})
+        self.assertEqual(code, 201, body)
+        self.assertEqual(body["status"], "completed", "原作业必须保持完工")
+        self.assertEqual(body["missing_sheets"], [2])
+        self.assertEqual([c["sheet_no"] for c in body["collation"]], [1, 3])
+        self.assertEqual(body["printed_sheets"], total - 1)
+        # 原纸记录保留为 voided，失败/历史仍可查
+        voided = [r for r in body["records"] if r["sheet_no"] == 2]
+        self.assertTrue(any(r["status"] == "voided" for r in voided))
+        self.assertTrue(all(r["status"] != "complete" for r in voided))
+
+    def test_void_requires_completed_job_and_valid_sheet(self):
+        job_id = self.finalize(self.make_doc("未完工", 4))["id"]
+        self.start(job_id, "P1")
+        code, body = self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 1})
+        self.assertEqual(code, 409, body)
+
+        done_id, _ = self._completed_job(pages=4, printer="P2")
+        code, body = self.srv.post(f"/api/jobs/{done_id}/voids", {"sheet_no": 9})
+        self.assertEqual(code, 400, body)
+        code, _ = self.srv.post(f"/api/jobs/{done_id}/voids", {"sheet_no": 1})
+        self.assertEqual(code, 201)
+        # 同一缺张不能重复作废
+        code, body = self.srv.post(f"/api/jobs/{done_id}/voids", {"sheet_no": 1})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "void_open")
+
+    def test_reprint_full_flow_refills_list(self):
+        job_id, total = self._completed_job(pages=6)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 2})
+        code, rp = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 2, "printer_id": "P2"})
+        self.assertEqual(code, 201, rp)
+        self.assertEqual(rp["status"], "printing")
+        self.assertEqual((rp["front_page"], rp["back_page"]), (3, 4))
+        self.assertTrue(rp["required_back"])
+        self.assertEqual(rp["printer_id"], "P2")
+
+        # 必须按原页码先正面后背面
+        code, body = self.reprint_side(rp["id"], "back", 2)
+        self.assertEqual(code, 409, body)
+        code, body = self.reprint_side(rp["id"], "front", 2)
+        self.assertEqual(code, 200, body)
+        # 出齐前清单仍缺张
+        self.assertEqual(self.job(job_id)["missing_sheets"], [2])
+        code, body = self.reprint_side(rp["id"], "back", 2)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["status"], "completed")
+
+        job = self.job(job_id)
+        self.assertEqual(job["missing_sheets"], [])
+        self.assertEqual(job["voids"][0]["status"], "filled")
+        self.assertEqual([c["sheet_no"] for c in job["collation"]], [1, 2, 3])
+        rec = next(r for r in job["records"] if r["is_reprint"] and r["sheet_no"] == 2 and r["status"] == "complete")
+        self.assertEqual(rec["printer_id"], "P2")
+        # 补齐后允许再次作废（重新进入缺张）
+        code, body = self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 2})
+        self.assertEqual(code, 201, body)
+        self.assertEqual(body["missing_sheets"], [2])
+
+    def test_odd_last_sheet_reprint_keeps_blank_back(self):
+        job_id, _ = self._completed_job(pages=5)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 3})
+        code, rp = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 3})
+        self.assertEqual(code, 201, rp)
+        self.assertFalse(rp["required_back"])
+        self.assertIsNone(rp["back_page"])
+        code, body = self.reprint_side(rp["id"], "back", 3)
+        self.assertEqual(code, 409, body)
+        self.complete_reprint(rp["id"], 3, required_back=False)
+        self.assertEqual(self.job(job_id)["missing_sheets"], [])
+
+    def test_only_one_in_flight_reprint_per_missing_sheet(self):
+        job_id, _ = self._completed_job(pages=6)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 2})
+        code, rp = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 2, "printer_id": "P2"})
+        self.assertEqual(code, 201, rp)
+        # 同一缺张第二份补印被拒（无论选哪台机）
+        code, body = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 2, "printer_id": "P1"})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "reprint_in_flight")
+        # 没有缺张记录不能派补印
+        code, body = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 1})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "no_void")
+
+    def test_reprint_contention_with_normal_job(self):
+        """补印与普通作业不能同时占用同一台机。"""
+        job_id, _ = self._completed_job(pages=4)
+        other_id = self.finalize(self.make_doc("普通作业", 4))["id"]
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 1})
+        code, _ = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 1, "printer_id": "P2"})
+        self.assertEqual(code, 201)
+        # P2 被补印占用，普通作业不能上 P2
+        code, body = self.srv.post(f"/api/jobs/{other_id}/start", {"printer_id": "P2"})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "printer_busy")
+        # 补印完成后 P2 释放，普通作业可以上
+        rp = self.job(job_id)["reprints"][0]
+        self.complete_reprint(rp["id"], 1, required_back=True)
+        self.assertEqual(self.printer("P2")["state"], "idle")
+        code, body = self.srv.post(f"/api/jobs/{other_id}/start", {"printer_id": "P2"})
+        self.assertEqual(code, 200, body)
+
+    def test_reprint_jam_stop_redispatch_and_complete(self):
+        """补印卡纸：停稳释放机台，缺张可再派，重印两面后补齐。"""
+        job_id, _ = self._completed_job(pages=4)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 1})
+        code, rp = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 1, "printer_id": "P2"})
+        self.assertEqual(code, 201)
+        rid = rp["id"]
+        self.reprint_side(rid, "front", 1)
+        code, body = self.srv.post(f"/api/reprints/{rid}/jam")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["status"], "jammed")
+        # 卡纸待停稳时不能再派
+        code, body = self.srv.post(f"/api/reprints/{rid}/redispatch", {})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "not_stopped")
+        self.assertEqual(self.printer("P2")["state"], "jammed")
+        # 缺张仍未补齐
+        self.assertEqual(self.job(job_id)["missing_sheets"], [1])
+        # 停稳幂等，停稳后机台释放
+        self.srv.post(f"/api/reprints/{rid}/stop")
+        code, body = self.srv.post(f"/api/reprints/{rid}/stop")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.printer("P2")["state"], "idle")
+        # 再派到空闲的 P1，失败半张的 scrapped 记录保留
+        code, body = self.srv.post(f"/api/reprints/{rid}/redispatch", {})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["status"], "printing")
+        self.assertEqual(body["printer_id"], "P1")
+        self.assertTrue(any(a["status"] == "scrapped" for a in body["attempts"]))
+        # 重复再派不产生第二个活动段
+        code, again = self.srv.post(f"/api/reprints/{rid}/redispatch", {})
+        self.assertEqual(code, 200, again)
+        self.assertEqual(len(again["segments"]), 2)
+        # 新段从该张开始重印两面
+        code, body = self.reprint_side(rid, "back", 1)
+        self.assertEqual(code, 409, "必须先重印正面")
+        self.complete_reprint(rid, 1, required_back=True)
+        job = self.job(job_id)
+        self.assertEqual(job["missing_sheets"], [])
+        self.assertEqual(job["status"], "completed")
+        # 原纸 voided、卡纸 scrapped、补印 complete 三类记录都可查
+        statuses = {(r["sheet_no"], r["status"]) for r in job["records"]}
+        self.assertIn((1, "voided"), statuses)
+        self.assertIn((1, "scrapped"), statuses)
+        self.assertIn((1, "complete"), statuses)
+
+    def test_reprint_survives_restart(self):
+        job_id, _ = self._completed_job(pages=6)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 2})
+        code, rp = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 2, "printer_id": "P2"})
+        self.assertEqual(code, 201)
+        rid = rp["id"]
+        self.reprint_side(rid, "front", 2)
+
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+
+        state = self.state()
+        restored = next(j for j in state["jobs"] if j["id"] == job_id)
+        self.assertEqual(restored["missing_sheets"], [2])
+        rp2 = next(r for r in state["reprints"] if r["id"] == rid)
+        self.assertEqual(rp2["status"], "printing")
+        self.assertEqual(rp2["printer_id"], "P2")
+        self.assertEqual(self.printer("P2")["reprint_id"], rid)
+        # 重启前正面已出，重启后只需把背面出齐即可补齐
+        code, body = self.reprint_side(rid, "back", 2)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["status"], "completed")
+        self.assertEqual(self.job(job_id)["missing_sheets"], [])
+
+    def test_stopped_reprint_survives_restart_and_redispatch(self):
+        job_id, _ = self._completed_job(pages=4)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 1})
+        code, rp = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 1, "printer_id": "P2"})
+        rid = rp["id"]
+        self.reprint_side(rid, "front", 1)
+        self.srv.post(f"/api/reprints/{rid}/jam")
+        self.srv.post(f"/api/reprints/{rid}/stop")
+        self.assertEqual(self.printer("P2")["state"], "idle")
+
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+
+        rp2 = next(r for r in self.state()["reprints"] if r["id"] == rid)
+        self.assertEqual(rp2["status"], "stopped")
+        self.assertEqual(self.job(job_id)["missing_sheets"], [1])
+        code, body = self.srv.post(f"/api/reprints/{rid}/redispatch", {})
+        self.assertEqual(code, 200, body)
+        self.complete_reprint(rid, 1, required_back=True)
+        self.assertEqual(self.job(job_id)["missing_sheets"], [])
+
+    def test_concurrent_reprint_requests_create_one_order(self):
+        job_id, _ = self._completed_job(pages=6)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 2})
+        results = []
+        lock = threading.Lock()
+
+        def worker():
+            code, body = self.srv.post(
+                f"/api/jobs/{job_id}/reprints", {"sheet_no": 2, "printer_id": "P2"}
+            )
+            with lock:
+                results.append((code, body))
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # 只有一个请求成功，其余因机台忙或缺张在途被拒，但不会产生两份补印
+        self.assertEqual(len([r for r in results if r[0] == 201]), 1, results)
+        job = self.job(job_id)
+        self.assertEqual(len(job["reprints"]), 1)
+        self.assertEqual(self.printer("P2")["state"], "printing")
+
+    def test_concurrent_redispatch_creates_one_segment(self):
+        job_id, _ = self._completed_job(pages=4)
+        self.srv.post(f"/api/jobs/{job_id}/voids", {"sheet_no": 1})
+        _, rp = self.srv.post(f"/api/jobs/{job_id}/reprints", {"sheet_no": 1, "printer_id": "P2"})
+        rid = rp["id"]
+        self.reprint_side(rid, "front", 1)
+        self.srv.post(f"/api/reprints/{rid}/jam")
+        self.srv.post(f"/api/reprints/{rid}/stop")
+
+        results = []
+        lock = threading.Lock()
+
+        def worker():
+            code, body = self.srv.post(f"/api/reprints/{rid}/redispatch", {})
+            with lock:
+                results.append((code, body))
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # 并发下不允许出现 409 之外的错误；关键不变量是只新建一个活动段
+        self.assertTrue(all(code in (200, 409) for code, _ in results), results)
+        rp2 = next(r for r in self.job(job_id)["reprints"] if r["id"] == rid)
+        # 仍然只有一个补印单、一个新活动段（共两段），缺张在途唯一
+        self.assertEqual(len(rp2["segments"]), 2)
+        self.assertEqual(len([s for s in rp2["segments"] if s["status"] == "active"]), 1)
+        self.assertEqual(rp2["status"], "printing")
 
 
 class EdgeCaseTests(BaseCase):

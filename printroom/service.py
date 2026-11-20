@@ -32,8 +32,12 @@ STATUS_LABELS = {
     "complete": "完整出纸",
     "scrapped": "作废",
     "in_progress": "出纸中",
+    "voided": "装订作废",
+    "open": "缺张",
+    "filled": "已补齐",
     "initial": "初始派单",
     "continuation": "换机续单",
+    "reprint": "补印单",
 }
 
 
@@ -91,6 +95,55 @@ def _in_progress_attempt(conn: sqlite3.Connection, job_id: int) -> Optional[sqli
     ).fetchone()
 
 
+def _get_reprint(conn: sqlite3.Connection, reprint_id: int) -> sqlite3.Row:
+    return _require(conn, "SELECT * FROM reprint_orders WHERE id = ?", (reprint_id,))
+
+
+def _reprint_segment(
+    conn: sqlite3.Connection, reprint_id: int, statuses: Optional[tuple[str, ...]] = None
+) -> Optional[sqlite3.Row]:
+    sql = "SELECT * FROM print_segments WHERE reprint_id = ?"
+    args: list[Any] = [reprint_id]
+    if statuses is not None:
+        sql += " AND status IN (%s)" % ",".join("?" for _ in statuses)
+        args.extend(statuses)
+    sql += " ORDER BY id DESC LIMIT 1"
+    return conn.execute(sql, tuple(args)).fetchone()
+
+
+def _open_void(conn: sqlite3.Connection, job_id: int, sheet_no: int) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM sheet_voids WHERE job_id = ? AND sheet_no = ? AND status = 'open'",
+        (job_id, sheet_no),
+    ).fetchone()
+
+
+def _open_reprint(conn: sqlite3.Connection, job_id: int, sheet_no: int) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM reprint_orders WHERE job_id = ? AND sheet_no = ? "
+        "AND status != 'completed' ORDER BY id DESC LIMIT 1",
+        (job_id, sheet_no),
+    ).fetchone()
+
+
+def _other_free_printer(conn: sqlite3.Connection, printer_id: str) -> Optional[str]:
+    other = "P2" if printer_id == "P1" else "P1"
+    return other if _printer_is_free(conn, other) else None
+
+
+def _require_reprint_printer(
+    conn: sqlite3.Connection, printer_id: Optional[str], fallback: str
+) -> str:
+    if printer_id:
+        _require_printer(conn, printer_id)
+        target = printer_id
+    else:
+        target = fallback
+    if not _printer_is_free(conn, target):
+        raise ServiceError("该打印机正忙，不能承接补印", code="printer_busy")
+    return target
+
+
 def _printer_is_free(conn: sqlite3.Connection, printer_id: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM print_segments WHERE printer_id = ? "
@@ -109,19 +162,21 @@ def _new_attempt(
     job: sqlite3.Row,
     segment: sqlite3.Row,
     sheet_no: int,
+    reprint_id: Optional[int] = None,
 ) -> None:
     front_page = 2 * sheet_no - 1
     back_page = 2 * sheet_no if 2 * sheet_no <= job["page_count"] else None
     conn.execute(
         """
         INSERT INTO sheet_attempts
-            (job_id, segment_id, sheet_no, printer_id, front_page, back_page,
+            (job_id, segment_id, reprint_id, sheet_no, printer_id, front_page, back_page,
              required_back, status, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'in_progress', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?)
         """,
         (
             job["id"],
             segment["id"],
+            reprint_id,
             sheet_no,
             segment["printer_id"],
             front_page,
@@ -459,6 +514,280 @@ def switch_job(
 
 
 # --------------------------------------------------------------------------
+# 装订作废与缺张补印
+# --------------------------------------------------------------------------
+
+
+def void_sheet(db_path: str, job_id: int, sheet_no: int, reason: str = "") -> dict[str, Any]:
+    """装订时作废一张成品：原纸记为 voided，清单标出缺张，原作业保持完工。"""
+    reason = (reason or "").strip()
+    if len(reason) > MAX_PAGE_CONTENT:
+        raise ServiceError("作废原因过长", status=400, code="invalid_field")
+    with db.transaction(db_path) as conn:
+        job = _get_job(conn, job_id)
+        if job["status"] != "completed":
+            raise ServiceError("只有已完工的作业才能在装订时作废成品张")
+        if not 1 <= sheet_no <= job["total_sheets"]:
+            raise ServiceError("张号超出该作业的纸张范围", status=400, code="invalid_sheet")
+        if _open_void(conn, job_id, sheet_no) is not None:
+            raise ServiceError("这张纸已是缺张，等待补印，不能重复作废", code="void_open")
+        if _open_reprint(conn, job_id, sheet_no) is not None:
+            raise ServiceError("这张纸已有在途补印", code="reprint_in_flight")
+
+        original = conn.execute(
+            "SELECT * FROM sheet_attempts WHERE job_id = ? AND sheet_no = ? "
+            "AND status = 'complete' ORDER BY id DESC LIMIT 1",
+            (job_id, sheet_no),
+        ).fetchone()
+        if original is None:
+            raise ServiceError("这张纸没有完整出纸的成品记录，不能作废", status=400, code="no_sheet")
+
+        ts = now_iso()
+        # 原纸记录保留为 voided，不删除，失败尝试与历史都还能查到。
+        conn.execute(
+            "UPDATE sheet_attempts SET status = 'voided', "
+            "scrap_reason = COALESCE(NULLIF(?, ''), '装订发现破损，成品作废'), ended_at = ? "
+            "WHERE id = ?",
+            (reason, ts, original["id"]),
+        )
+        cur = conn.execute(
+            "INSERT INTO sheet_voids(job_id, sheet_no, reason, status, created_at) "
+            "VALUES (?, ?, ?, 'open', ?)",
+            (job_id, sheet_no, reason or "装订发现破损，成品作废", ts),
+        )
+        void_row = _require(conn, "SELECT * FROM sheet_voids WHERE id = ?", (cur.lastrowid,))
+        out = _serialize_job(conn, job)
+        out["void"] = _void_dict(conn, void_row)
+        return out
+
+
+def start_reprint(
+    db_path: str, job_id: int, sheet_no: int, printer_id: Optional[str] = None
+) -> dict[str, Any]:
+    """在空闲机上为缺张派一份补印单；同一缺张只允许一份在途补印。"""
+    with db.transaction(db_path) as conn:
+        job = _get_job(conn, job_id)
+        if not 1 <= sheet_no <= job["total_sheets"]:
+            raise ServiceError("张号超出该作业的纸张范围", status=400, code="invalid_sheet")
+        void_row = _open_void(conn, job_id, sheet_no)
+        if void_row is None:
+            raise ServiceError("这张纸没有待补的缺张记录", code="no_void")
+
+        existing = _open_reprint(conn, job_id, sheet_no)
+        if existing is not None:
+            if existing["status"] == "queued":
+                raise ServiceError("这张纸的补印单已排队，尚未派到机台", code="reprint_queued")
+            raise ServiceError("这张纸已有在途补印", code="reprint_in_flight")
+
+        fallback = next(
+            (p["id"] for p in conn.execute("SELECT id FROM printers ORDER BY position")
+             if _printer_is_free(conn, p["id"])),
+            None,
+        )
+        target = _require_reprint_printer(conn, printer_id, fallback or "P1")
+
+        front_page = 2 * sheet_no - 1
+        back_page = 2 * sheet_no if 2 * sheet_no <= job["page_count"] else None
+        ts = now_iso()
+        cur = conn.execute(
+            """
+            INSERT INTO reprint_orders
+                (job_id, sheet_no, void_id, front_page, back_page, required_back,
+                 status, created_at, dispatched_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'printing', ?, ?)
+            """,
+            (job_id, sheet_no, void_row["id"], front_page, back_page,
+             1 if back_page is not None else 0, ts, ts),
+        )
+        reprint = _get_reprint(conn, cur.lastrowid)
+        try:
+            seg_cur = conn.execute(
+                """
+                INSERT INTO print_segments
+                    (job_id, printer_id, kind, start_sheet, status, reprint_id, created_at)
+                VALUES (?, ?, 'reprint', ?, 'active', ?, ?)
+                """,
+                (job_id, target, sheet_no, reprint["id"], ts),
+            )
+        except sqlite3.IntegrityError:
+            raise ServiceError("该打印机正忙，不能承接补印", code="printer_busy")
+        segment = _require(conn, "SELECT * FROM print_segments WHERE id = ?", (seg_cur.lastrowid,))
+        _new_attempt(conn, job, segment, sheet_no, reprint_id=reprint["id"])
+        return _reprint_payload(conn, reprint["id"])
+
+
+def print_reprint_side(
+    db_path: str, reprint_id: int, side: str, expected_sheet: Optional[int] = None
+) -> dict[str, Any]:
+    """补印逐面出纸：按原页码先正面后背面，末张背面仍留白，出齐后才填回清单。"""
+    if side not in ("front", "back"):
+        raise ServiceError("side 必须是 front 或 back", status=400, code="invalid_side")
+    with db.transaction(db_path) as conn:
+        reprint = _get_reprint(conn, reprint_id)
+        if reprint["status"] != "printing":
+            raise ServiceError("补印单不在打印中", code="reprint_not_printing")
+        segment = _reprint_segment(conn, reprint_id, ("active",))
+        if segment is None:
+            raise ServiceError("找不到补印的活动打印段")
+        attempt = conn.execute(
+            "SELECT * FROM sheet_attempts WHERE reprint_id = ? AND status = 'in_progress' "
+            "ORDER BY id DESC LIMIT 1",
+            (reprint_id,),
+        ).fetchone()
+        if attempt is None:
+            raise ServiceError("补印当前没有待出纸的纸张")
+        if expected_sheet is not None and expected_sheet != attempt["sheet_no"]:
+            raise ServiceError(
+                f"页序已变化，当前应补印第 {attempt['sheet_no']} 张",
+                code="sheet_mismatch",
+            )
+
+        ts = now_iso()
+        if side == "front":
+            if attempt["front_printed"]:
+                raise ServiceError("补印纸正面已经打印")
+            conn.execute(
+                "UPDATE sheet_attempts SET front_printed = 1, front_printed_at = ? WHERE id = ?",
+                (ts, attempt["id"]),
+            )
+        else:
+            if not attempt["required_back"]:
+                raise ServiceError("该张背面按原规则留白，无需打印")
+            if not attempt["front_printed"]:
+                raise ServiceError("必须先打印正面")
+            if attempt["back_printed"]:
+                raise ServiceError("补印纸背面已经打印")
+            conn.execute(
+                "UPDATE sheet_attempts SET back_printed = 1, back_printed_at = ? WHERE id = ?",
+                (ts, attempt["id"]),
+            )
+
+        refreshed = _require(conn, "SELECT * FROM sheet_attempts WHERE id = ?", (attempt["id"],))
+        complete = bool(refreshed["front_printed"]) and (
+            not refreshed["required_back"] or bool(refreshed["back_printed"])
+        )
+        if complete:
+            # 所需印面全部出齐：补印纸计为完整出纸，然后才填回装订清单。
+            conn.execute(
+                "UPDATE sheet_attempts SET status = 'complete', ended_at = ? WHERE id = ?",
+                (ts, attempt["id"]),
+            )
+            conn.execute(
+                "UPDATE print_segments SET status = 'completed', ended_at = ? WHERE id = ?",
+                (ts, segment["id"]),
+            )
+            conn.execute(
+                "UPDATE reprint_orders SET status = 'completed', completed_at = ? WHERE id = ?",
+                (ts, reprint_id),
+            )
+            conn.execute(
+                "UPDATE sheet_voids SET status = 'filled', filled_reprint_id = ?, filled_at = ? "
+                "WHERE id = ?",
+                (reprint_id, ts, reprint["void_id"]),
+            )
+        return _reprint_payload(conn, reprint_id)
+
+
+def report_reprint_jam(db_path: str, reprint_id: int) -> dict[str, Any]:
+    """补印卡纸：当前半张作废，机台进入待停稳，不另派补印（幂等）。"""
+    with db.transaction(db_path) as conn:
+        reprint = _get_reprint(conn, reprint_id)
+        if reprint["status"] == "jammed":
+            return _reprint_payload(conn, reprint_id)
+        if reprint["status"] != "printing":
+            raise ServiceError("补印单不在打印中，无法报告卡纸")
+        segment = _reprint_segment(conn, reprint_id, ("active",))
+        if segment is None:
+            raise ServiceError("找不到补印的活动打印段")
+        attempt = conn.execute(
+            "SELECT * FROM sheet_attempts WHERE reprint_id = ? AND status = 'in_progress' "
+            "ORDER BY id DESC LIMIT 1",
+            (reprint_id,),
+        ).fetchone()
+        ts = now_iso()
+        if attempt is not None:
+            conn.execute(
+                "UPDATE sheet_attempts SET status = 'scrapped', "
+                "scrap_reason = '补印卡纸，半张作废', ended_at = ? WHERE id = ?",
+                (ts, attempt["id"]),
+            )
+        conn.execute(
+            "UPDATE print_segments SET status = 'jammed', ended_at = ?, note = ? WHERE id = ?",
+            ("补印卡纸，等待原机停稳", ts, segment["id"]),
+        )
+        conn.execute(
+            "UPDATE reprint_orders SET status = 'jammed' WHERE id = ?", (reprint_id,)
+        )
+        return _reprint_payload(conn, reprint_id)
+
+
+def confirm_reprint_stopped(db_path: str, reprint_id: int) -> dict[str, Any]:
+    """补印机台确认停稳后释放机台，缺张可再次派单（幂等）。"""
+    with db.transaction(db_path) as conn:
+        reprint = _get_reprint(conn, reprint_id)
+        if reprint["status"] == "stopped":
+            return _reprint_payload(conn, reprint_id)
+        if reprint["status"] != "jammed":
+            raise ServiceError("当前没有等待确认停稳的补印卡纸")
+        segment = _reprint_segment(conn, reprint_id, ("jammed",))
+        if segment is None:
+            raise ServiceError("找不到待停稳的补印打印段")
+        ts = now_iso()
+        conn.execute(
+            "UPDATE print_segments SET status = 'stopped', ended_at = ?, note = ? WHERE id = ?",
+            ("补印机台已确认停稳，可再次派单", ts, segment["id"]),
+        )
+        conn.execute(
+            "UPDATE reprint_orders SET status = 'stopped' WHERE id = ?", (reprint_id,)
+        )
+        return _reprint_payload(conn, reprint_id)
+
+
+def redispatch_reprint(
+    db_path: str, reprint_id: int, printer_id: Optional[str] = None
+) -> dict[str, Any]:
+    """停稳后再次派补印，从该缺张第一张起按原页码逐面重印；重复请求不重复派单。"""
+    with db.transaction(db_path) as conn:
+        reprint = _get_reprint(conn, reprint_id)
+        latest = _reprint_segment(conn, reprint_id)
+        if latest is None:
+            raise ServiceError("补印单尚未派到机台")
+        if latest["status"] == "jammed":
+            raise ServiceError("原机尚未确认停稳，不能再派补印", code="not_stopped")
+        if latest["status"] == "active":
+            # 补印正在打印，重复请求直接返回当前状态，不派第二份。
+            return _reprint_payload(conn, reprint_id)
+        if latest["status"] != "stopped":
+            raise ServiceError("当前补印单状态不能再派")
+
+        source = latest
+        fallback = _other_free_printer(conn, source["printer_id"]) or source["printer_id"]
+        target = _require_reprint_printer(conn, printer_id, fallback)
+
+        job = _get_job(conn, reprint["job_id"])
+        ts = now_iso()
+        try:
+            seg_cur = conn.execute(
+                """
+                INSERT INTO print_segments
+                    (job_id, printer_id, kind, start_sheet, status, reprint_id, created_at)
+                VALUES (?, ?, 'reprint', ?, 'active', ?, ?)
+                """,
+                (job["id"], target, reprint["sheet_no"], reprint_id, ts),
+            )
+        except sqlite3.IntegrityError:
+            raise ServiceError("该打印机正忙，不能承接补印", code="printer_busy")
+        segment = _require(conn, "SELECT * FROM print_segments WHERE id = ?", (seg_cur.lastrowid,))
+        conn.execute(
+            "UPDATE reprint_orders SET status = 'printing', dispatched_at = ? WHERE id = ?",
+            (ts, reprint_id),
+        )
+        # 卡纸的半张已作废，新段从该缺张开始重新打印两面（末张背面仍留白）。
+        _new_attempt(conn, job, segment, reprint["sheet_no"], reprint_id=reprint_id)
+        return _reprint_payload(conn, reprint_id)
+
+
+# --------------------------------------------------------------------------
 # 查询与序列化
 # --------------------------------------------------------------------------
 
@@ -504,6 +833,7 @@ def _serialize_job(conn: sqlite3.Connection, job: sqlite3.Row) -> dict[str, Any]
         )
     ]
     # 装订核对视图：只取完整出纸的纸张，按张号排序，给出正/背面页码。
+    # 已作废（voided）的原纸不在其中，缺张位置由 voids/missing_sheets 标出。
     out["collation"] = [
         _attempt_dict(conn, a)
         for a in conn.execute(
@@ -512,6 +842,63 @@ def _serialize_job(conn: sqlite3.Connection, job: sqlite3.Row) -> dict[str, Any]
             (job["id"],),
         )
     ]
+    out["voids"] = [
+        _void_dict(conn, v)
+        for v in conn.execute(
+            "SELECT * FROM sheet_voids WHERE job_id = ? ORDER BY id", (job["id"],)
+        )
+    ]
+    out["reprints"] = [
+        _reprint_dict(conn, r)
+        for r in conn.execute(
+            "SELECT * FROM reprint_orders WHERE job_id = ? ORDER BY id", (job["id"],)
+        )
+    ]
+    out["missing_sheets"] = [
+        row["sheet_no"]
+        for row in conn.execute(
+            "SELECT sheet_no FROM sheet_voids WHERE job_id = ? AND status = 'open' "
+            "ORDER BY sheet_no",
+            (job["id"],),
+        )
+    ]
+    return out
+
+
+def _void_dict(conn: sqlite3.Connection, void_row: sqlite3.Row) -> dict[str, Any]:
+    out = _row(void_row)
+    out["label"] = STATUS_LABELS.get(void_row["status"], void_row["status"])
+    return out
+
+
+def _reprint_dict(conn: sqlite3.Connection, reprint: sqlite3.Row) -> dict[str, Any]:
+    out = _row(reprint)
+    out["label"] = STATUS_LABELS.get(reprint["status"], reprint["status"])
+    out["required_back"] = bool(reprint["required_back"])
+    out["segments"] = [
+        _segment_dict(conn, s)
+        for s in conn.execute(
+            "SELECT * FROM print_segments WHERE reprint_id = ? ORDER BY id",
+            (reprint["id"],),
+        )
+    ]
+    out["attempts"] = [
+        _attempt_dict(conn, a)
+        for a in conn.execute(
+            "SELECT * FROM sheet_attempts WHERE reprint_id = ? ORDER BY id",
+            (reprint["id"],),
+        )
+    ]
+    latest = out["segments"][-1] if out["segments"] else None
+    out["printer_id"] = latest["printer_id"] if latest else None
+    out["printer_name"] = latest["printer_name"] if latest else None
+    return out
+
+
+def _reprint_payload(conn: sqlite3.Connection, reprint_id: int) -> dict[str, Any]:
+    reprint = _get_reprint(conn, reprint_id)
+    out = _reprint_dict(conn, reprint)
+    out["job"] = _serialize_job(conn, _get_job(conn, reprint["job_id"]))
     return out
 
 
@@ -534,6 +921,7 @@ def _attempt_dict(conn: sqlite3.Connection, attempt: sqlite3.Row) -> dict[str, A
     out["required_back"] = bool(attempt["required_back"])
     out["front_printed"] = bool(attempt["front_printed"])
     out["back_printed"] = bool(attempt["back_printed"])
+    out["is_reprint"] = attempt["reprint_id"] is not None
     return out
 
 
@@ -548,6 +936,9 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
     out["job_title"] = None
     out["segment_id"] = None
     out["segment_status"] = None
+    out["reprint_id"] = None
+    out["reprint_sheet"] = None
+    out["kind"] = None
     if seg is None:
         out["state"] = "idle"
     else:
@@ -562,6 +953,11 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
         out["segment_status"] = seg["status"]
         out["next_sheet"] = job["next_sheet"]
         out["total_sheets"] = job["total_sheets"]
+        out["kind"] = seg["kind"]
+        out["reprint_id"] = seg["reprint_id"]
+        if seg["reprint_id"] is not None:
+            rp = _get_reprint(conn, seg["reprint_id"])
+            out["reprint_sheet"] = rp["sheet_no"]
         attempt = _in_progress_attempt(conn, seg["job_id"])
         if attempt is not None and attempt["segment_id"] == seg["id"]:
             out["attempt"] = _attempt_dict(conn, attempt)
@@ -590,11 +986,16 @@ def get_state(db_path: str) -> dict[str, Any]:
                 "SELECT * FROM sheet_attempts ORDER BY id DESC LIMIT 500"
             )
         ]
+        reprints = [
+            _reprint_dict(conn, r)
+            for r in conn.execute("SELECT * FROM reprint_orders ORDER BY id DESC")
+        ]
         return {
             "documents": documents,
             "jobs": jobs,
             "printers": printers,
             "records": attempts,
+            "reprints": reprints,
             "server_time": now_iso(),
         }
 
@@ -602,6 +1003,11 @@ def get_state(db_path: str) -> dict[str, Any]:
 def get_job(db_path: str, job_id: int) -> dict[str, Any]:
     with db.reading(db_path) as conn:
         return _serialize_job(conn, _get_job(conn, job_id))
+
+
+def get_reprint(db_path: str, reprint_id: int) -> dict[str, Any]:
+    with db.reading(db_path) as conn:
+        return _reprint_dict(conn, _get_reprint(conn, reprint_id))
 
 
 def get_document(db_path: str, document_id: int) -> dict[str, Any]:
